@@ -221,12 +221,12 @@
             general = {
               lock_cmd = "hyprlock";
               before_sleep_cmd = "loginctl lock-session";
-              after_sleep_cmd = "hyprctl dispatch dpms on";
+              after_sleep_cmd = "hyprctl dispatch 'hl.dsp.dpms(\"on\")'";
             };
             listener = lib.optional (osConfig.networking.hostName == "mbp") {
               timeout = 300;
-              on-timeout = "hyprctl dispatch dpms off";
-              on-resume = "hyprctl dispatch dpms on";
+              on-timeout = "hyprctl dispatch 'hl.dsp.dpms(\"off\")'";
+              on-resume = "hyprctl dispatch 'hl.dsp.dpms(\"on\")'";
             } ++ [{
               timeout = 600;
               on-timeout = "loginctl lock-session";
@@ -517,7 +517,11 @@
         services.greetd = {
           enable = true;
           settings = {
-            default_session = { user = "mads"; command = "uwsm start -eD Hyprland hyprland.desktop"; };
+            # Autologin must be initial_session: it gets logind class `user`, which can be locked.
+            # default_session is class `greeter` and `loginctl lock-session` refuses it, so hypridle never locked.
+            initial_session = { user = "mads"; command = "uwsm start -eD Hyprland hyprland.desktop"; };
+            # Fallback greeter after logout or a Hyprland crash (runs as the module's `greeter` user).
+            default_session.command = "${pkgs.greetd}/bin/agreety --cmd 'uwsm start -eD Hyprland hyprland.desktop'";
           };
         };
 
@@ -590,6 +594,14 @@
               boot.loader.systemd-boot.enable = true;
               boot.loader.systemd-boot.configurationLimit = 3;
               boot.extraModprobeConfig = "options hid_apple fnmode=1";
+
+              # ponytail: s2idle hard-hangs ~1 in 4 lid-close suspends on this Asahi kernel (AsahiLinux/linux#262);
+              # stay awake with the lid closed and let hypridle blank the panel. Revisit when upstream fixes sleep.
+              services.logind.settings.Login = {
+                HandleLidSwitch = "ignore";
+                HandleLidSwitchExternalPower = "ignore";
+                HandleLidSwitchDocked = "ignore";
+              };
 
               services.btrfs.autoScrub = {
                 enable = true;
