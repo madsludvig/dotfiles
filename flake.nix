@@ -196,9 +196,9 @@
             background = [ { color = "rgb(000000)"; } ];
             input-field = [{
               size = "400, 60";
-              outline_thickness = 20;
+              outline_thickness = 2;
               rounding = 0;
-              outer_color = "rgba(ffffffff)";
+              outer_color = "rgba(333333ff)";
               inner_color = "rgba(000000ff)";
               font_color = "rgb(ffffff)";
               font_family = "JetBrainsMono Nerd Font";
