@@ -541,7 +541,7 @@
 
         users.users.mads = {
           isNormalUser = true;
-          extraGroups = [ "wheel" "video" "docker" ];
+          extraGroups = [ "wheel" "video" "docker" "dialout" ];
           shell = pkgs.zsh;
           initialPassword = "changeme";
         };
