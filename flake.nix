@@ -513,6 +513,7 @@
         services.hypridle.enable = true;
         security.pam.services.hyprlock.enableGnomeKeyring = true;
 
+        programs.steam.enable = true;
 
         services.greetd = {
           enable = true;
