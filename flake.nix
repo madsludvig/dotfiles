@@ -471,7 +471,7 @@
           bluetui 
           impala 
           fastfetch 
-          remmina 
+          remmina
           unzip
         ];
       };
