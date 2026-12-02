@@ -479,9 +479,12 @@
       # ───────────────────── shared system (both hosts) ─────────────────────
       common = { pkgs, ... }: {
         nix.settings.experimental-features = [ "nix-command" "flakes" ];
-        nix.settings.extra-substituters = [ "https://deepvis.cachix.org" ];
+        # cache.nixos-cuda.org: prebuilt CUDA packages (cuBLAS, NCCL, …), the same cache CI and
+        # the edge machines use, so nothing from NVIDIA is compiled here.
+        nix.settings.extra-substituters = [ "https://deepvis.cachix.org" "https://cache.nixos-cuda.org" ];
         nix.settings.extra-trusted-public-keys = [
           "deepvis.cachix.org-1:UE/H6ERLwqhSqubzh8+pzl9eTm0kpMExGe0ym6fENp8="
+          "cache.nixos-cuda.org:74DUi4Ye579gUqzH4ziL9IyiJBlDpMRn9MBN8oNan9M="
         ];
         nix.settings.netrc-file = "/etc/nix/netrc";
 
@@ -714,6 +717,36 @@
                     if select.select([hub], [], [], 0.5)[0]:
                         os.read(hub, 17)
               '';
+              # virtiofsd for the VM's ~/share export. The Windows guest acts as uid/gid 0; map that to mads/users
+              # both ways so files it creates are owned by mads and mads' files look owned by the guest.
+              virtiofsdShare = pkgs.writeShellScriptBin "virtiofsd-share" ''
+                exec ${pkgs.virtiofsd}/bin/virtiofsd "$@" --translate-uid map:0:1000:1 --translate-gid map:0:100:1
+              '';
+              # `windows`: the VM lives exactly as long as this command. Starting it makes libvirt move the RTX 5080
+              # (managed hostdevs) from nvidia to vfio-pci; closing the client shuts Windows down and waits, after
+              # which libvirt gives the card back to nvidia. Refuses to start while something on the host uses the card.
+              windows = pkgs.writeShellScriptBin "windows" ''
+                set -eu
+                PATH=${pkgs.coreutils}/bin:${pkgs.psmisc}/bin:${pkgs.libvirt}/bin:${pkgs.looking-glass-client}/bin
+                export LIBVIRT_DEFAULT_URI=qemu:///system
+                vm=solidworks
+                if [ "$(virsh domstate $vm)" != running ]; then
+                  if fuser -s /dev/nvidia* 2>/dev/null; then
+                    echo "the RTX 5080 is in use on the host, stop these first:" >&2; fuser -v /dev/nvidia* 2>&1 >&2 || true; exit 1
+                  fi
+                  virsh start $vm
+                fi
+                stop() {
+                  trap "" INT HUP TERM
+                  echo "shutting down Windows, the GPU returns to the host once it is off..."
+                  until [ "$(virsh domstate $vm)" = "shut off" ]; do
+                    virsh shutdown $vm >/dev/null 2>&1 || true   # repeated: Windows ignores the request at the lock screen
+                    sleep 3
+                  done
+                }
+                trap stop EXIT
+                looking-glass-client -F "$@" || true
+              '';
             in {
               networking.hostName = "pc";
 
@@ -739,7 +772,69 @@
                 nvidiaSettings = false;
               };
 
-              boot.kernelModules = [ "i2c-dev" ];
+              # ── Windows VM: RTX 5080 passed through, shown on the Hyprland desktop via Looking Glass ──
+              # The desktop runs on the iGPU (monitor on the motherboard DP). The 5080 belongs to nvidia (CUDA on the
+              # host) except while the VM runs; see the `windows` command. Domain XML and setup walkthrough live in ~/vm/.
+              # amdgpu comes up in the initrd, so the iGPU's /dev/dri/igpu link (udev rule below) exists before greetd.
+              boot.initrd.kernelModules = [ "amdgpu" ];
+              boot.kernelParams = [ "iommu=pt" ];
+
+              virtualisation.libvirtd = {
+                enable = true;
+                onBoot = "ignore";
+                onShutdown = "shutdown";
+                qemu.swtpm.enable = true;   # Windows 11 insists on a TPM
+                qemu.vhostUserPackages = [ pkgs.virtiofsd ];   # virtiofs shares; the VM uses the virtiofsd-share wrapper
+              };
+              programs.virt-manager.enable = true;
+              virtualisation.spiceUSBRedirection.enable = true;   # hand a USB device (SpaceMouse, dongle) to the VM
+              users.users.mads.extraGroups = [ "libvirtd" ];
+              environment.sessionVariables.LIBVIRT_DEFAULT_URI = "qemu:///system";
+              # Looking Glass frame buffer, shared by qemu (root) and the client (mads).
+              # 128 MiB holds 3840x2160 SDR double-buffered; HDR in the guest needs 512.
+              systemd.tmpfiles.rules = [ "f /dev/shm/looking-glass 0660 mads kvm -" ];
+              environment.etc."virtio-win.iso".source = pkgs.virtio-win.src;   # stable path for the VM's driver CD
+              environment.systemPackages = [ pkgs.looking-glass-client virtiofsdShare windows ];
+
+              # Stable, colon-free name for the iGPU's DRM node. Card numbers swap between boots, and aquamarine
+              # splits AQ_DRM_DEVICES on ':' so the by-path link (pci-0000:74:00.0-card) cannot be used there.
+              services.udev.extraRules = ''
+                SUBSYSTEM=="drm", KERNEL=="card[0-9]*", ENV{ID_PATH}=="pci-0000:74:00.0", SYMLINK+="dri/igpu"
+                # CrinEar Protocol Micro dongle: user access to its HID PEQ interface (GROUP, since uaccess in 99-local is too late)
+                SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3302", ATTRS{idProduct}=="c20f", GROUP="users", MODE="0660"
+              '';
+
+              home-manager.users.mads = {
+                # virt-manager console releases the keyboard/mouse grab on Ctrl+Super (Control_L, Super_L keyvals)
+                # instead of Ctrl+Alt.
+                dconf.settings."org/virt-manager/virt-manager/console".grab-keys = "65507,65515";
+                # Hyprland renders on the iGPU only, so a 5080 handed back to nvidia is never grabbed by the compositor.
+                xdg.configFile."uwsm/env".text = "export AQ_DRM_DEVICES=/dev/dri/igpu\n";
+                xdg.configFile."looking-glass/client.ini".text = ''
+                  [input]
+                  rawMouse=yes
+                  ; release the VM's keyboard/mouse grab with Right Ctrl (97 = KEY_RIGHTCTRL)
+                  escapeKey=97
+
+                  [spice]
+                  audio=yes
+                '';
+              };
+
+              # herdr-core up from boot (linger: before any login), so Herdr Mobile and `hc --on pc` over Tailscale SSH
+              # always find it. The profile path keeps the unit identical across rebuilds, so a switch never restarts it.
+              users.users.mads.linger = true;
+              systemd.user.services.herdr-core = {
+                description = "herdr-core";
+                wantedBy = [ "default.target" ];
+                unitConfig.ConditionUser = "mads";
+                serviceConfig = {
+                  ExecStart = "/etc/profiles/per-user/mads/bin/herdr-core serve";
+                  Restart = "on-failure";
+                };
+              };
+
+              boot.kernelModules = [ "i2c-dev" "vfio-pci" ];
               systemd.services.rgb = {
                 description = "Case lighting";
                 wantedBy = [ "multi-user.target" ];
